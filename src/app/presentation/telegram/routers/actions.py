@@ -7,7 +7,14 @@ from app.application.use_cases.process_documents import ProcessDocumentsCommand,
 from app.domain.entities import OperationType, User
 from app.domain.errors import AppError
 from app.presentation.telegram.di import Container
-from app.presentation.telegram.keyboards import session_documents_keyboard, target_formats_keyboard
+from app.presentation.telegram.keyboards import (
+    processing_error_keyboard,
+    processing_result_keyboard,
+    session_documents_keyboard,
+    target_formats_keyboard,
+)
+from app.presentation.telegram.progress import ProgressAnimator
+from app.presentation.telegram.safe_edit import safe_edit_reply_markup, safe_edit_text
 
 router = Router()
 
@@ -27,11 +34,20 @@ async def list_session_documents(callback: CallbackQuery, container: Container, 
     selected = await _selected(state)
 
     if not documents:
-        await callback.message.edit_text("В текущей сессии нет документов. Отправьте файл боту.")
+        await safe_edit_text(
+            callback.message,
+            "📄 В текущей сессии пока нет документов.\n\nОтправьте файл или изображение в этот чат.",
+            reply_markup=session_documents_keyboard([], selected),
+        )
         await callback.answer()
         return
 
-    await callback.message.edit_text("Выберите один или несколько документов:", reply_markup=session_documents_keyboard(documents, selected))
+    await safe_edit_text(
+        callback.message,
+        "📄 Документы в текущей сессии\n\n"
+        "Отметьте один или несколько файлов галочками, затем выберите действие.",
+        reply_markup=session_documents_keyboard(documents, selected),
+    )
     await callback.answer()
 
 
@@ -41,16 +57,28 @@ async def toggle_document(callback: CallbackQuery, container: Container, state: 
     selected = set() if value == "clear" else await _selected(state)
 
     if value != "clear":
-        selected.remove(value) if value in selected else selected.add(value)
+        if value in selected:
+            selected.remove(value)
+        else:
+            selected.add(value)
 
     await _save_selected(state, selected)
+
     documents = await ListSessionDocumentsUseCase(container.session_repo).execute(callback.from_user.id)
-    await callback.message.edit_reply_markup(reply_markup=session_documents_keyboard(documents, selected))
+    await safe_edit_reply_markup(
+        callback.message,
+        reply_markup=session_documents_keyboard(documents, selected),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("process:"))
-async def process_selected(callback: CallbackQuery, container: Container, state: FSMContext, user: User) -> None:
+async def process_selected(
+    callback: CallbackQuery,
+    container: Container,
+    state: FSMContext,
+    user: User,
+) -> None:
     operation = OperationType(callback.data.split(":", 1)[1])
     selected = await _selected(state)
 
@@ -58,17 +86,39 @@ async def process_selected(callback: CallbackQuery, container: Container, state:
         await callback.answer("Выберите хотя бы один документ", show_alert=True)
         return
 
-    use_case = ProcessDocumentsUseCase(container.processing_client, container.document_repo, container.session_repo)
+    file_ids = sorted(selected)
+    use_case = ProcessDocumentsUseCase(
+        container.processing_client,
+        container.document_repo,
+        container.session_repo,
+    )
 
-    try:
-        await use_case.execute(ProcessDocumentsCommand(user_id=user.id, telegram_id=callback.from_user.id, file_ids=sorted(selected), operation=operation))
-    except AppError as exc:
-        await callback.message.edit_text(f"Ошибка: {exc}")
-        await callback.answer()
-        return
+    async with ProgressAnimator(callback.message, base_text="⏳ Обработка документов") as progress:
+        try:
+            await use_case.execute(
+                ProcessDocumentsCommand(
+                    user_id=user.id,
+                    telegram_id=callback.from_user.id,
+                    file_ids=file_ids,
+                    operation=operation,
+                )
+            )
+        except AppError as exc:
+            await progress.finish(
+                f"⚠️ Ошибка обработки:\n\n<code>{exc}</code>\n\n"
+                "Вы можете вернуться к списку документов и повторить действие.",
+                reply_markup=processing_error_keyboard(),
+            )
+            await callback.answer()
+            return
+
+        await progress.finish(
+            "✅ Обработка завершена.\n\n"
+            "Результаты доступны в истории и в карточке документа.",
+            reply_markup=processing_result_keyboard(file_ids),
+        )
 
     await state.update_data(selected_file_ids=[])
-    await callback.message.edit_text("Обработка завершена. Результаты доступны в истории.")
     await callback.answer()
 
 
@@ -77,12 +127,22 @@ async def show_convert_formats(callback: CallbackQuery, state: FSMContext) -> No
     if not await _selected(state):
         await callback.answer("Выберите хотя бы один документ", show_alert=True)
         return
-    await callback.message.edit_text("Выберите целевой формат:", reply_markup=target_formats_keyboard())
+
+    await safe_edit_text(
+        callback.message,
+        "🔁 Выберите целевой формат:",
+        reply_markup=target_formats_keyboard(),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("convert:to:"))
-async def convert_selected(callback: CallbackQuery, container: Container, state: FSMContext, user: User) -> None:
+async def convert_selected(
+    callback: CallbackQuery,
+    container: Container,
+    state: FSMContext,
+    user: User,
+) -> None:
     target_format = callback.data.split(":")[-1]
     selected = await _selected(state)
 
@@ -90,15 +150,37 @@ async def convert_selected(callback: CallbackQuery, container: Container, state:
         await callback.answer("Выберите хотя бы один документ", show_alert=True)
         return
 
-    use_case = ProcessDocumentsUseCase(container.processing_client, container.document_repo, container.session_repo)
+    file_ids = sorted(selected)
+    use_case = ProcessDocumentsUseCase(
+        container.processing_client,
+        container.document_repo,
+        container.session_repo,
+    )
 
-    try:
-        await use_case.execute(ProcessDocumentsCommand(user_id=user.id, telegram_id=callback.from_user.id, file_ids=sorted(selected), operation=OperationType.CONVERT, target_format=target_format))
-    except AppError as exc:
-        await callback.message.edit_text(f"Ошибка: {exc}")
-        await callback.answer()
-        return
+    async with ProgressAnimator(callback.message, base_text="⏳ Конвертация документов") as progress:
+        try:
+            await use_case.execute(
+                ProcessDocumentsCommand(
+                    user_id=user.id,
+                    telegram_id=callback.from_user.id,
+                    file_ids=file_ids,
+                    operation=OperationType.CONVERT,
+                    target_format=target_format,
+                )
+            )
+        except AppError as exc:
+            await progress.finish(
+                f"⚠️ Ошибка конвертации:\n\n<code>{exc}</code>\n\n"
+                "Вы можете вернуться к списку документов и повторить действие.",
+                reply_markup=processing_error_keyboard(),
+            )
+            await callback.answer()
+            return
+
+        await progress.finish(
+            "✅ Конвертация завершена.\n\nРезультаты доступны в истории.",
+            reply_markup=processing_result_keyboard(file_ids),
+        )
 
     await state.update_data(selected_file_ids=[])
-    await callback.message.edit_text("Конвертация завершена. Результаты доступны в истории.")
     await callback.answer()

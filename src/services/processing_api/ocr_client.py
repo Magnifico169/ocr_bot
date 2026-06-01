@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -14,7 +15,7 @@ class OcrClient:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def recognize(self, path: Path) -> str:
+    async def recognize(self, path: Path) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=180) as client:
             with path.open("rb") as file:
                 response = await client.post(
@@ -22,4 +23,8 @@ class OcrClient:
                     files={"file": (path.name, file, "application/octet-stream")},
                 )
             response.raise_for_status()
-            return response.json()["text"]
+            payload = response.json()
+            return {
+                "text": payload.get("text", ""),
+                "blocks": payload.get("blocks", []),
+            }

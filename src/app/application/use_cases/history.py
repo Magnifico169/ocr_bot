@@ -48,7 +48,8 @@ class DownloadDocumentUseCase:
         elif command.variant == DocumentVariant.TRANSCRIPT:
             filename = f"{Path(safe_name).stem}.md"
         else:
-            filename = f"{Path(safe_name).stem}_masked.{document.extension}"
+            masked_ext = Path(document.minio_masked_key).suffix.lstrip(".") if document.minio_masked_key else document.extension
+            filename = f"{Path(safe_name).stem}_masked.{masked_ext}"
 
         return await self.object_storage.download_file(key, command.destination_dir / filename)
 
