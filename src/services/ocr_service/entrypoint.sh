@@ -58,4 +58,4 @@ export SURYA_INFERENCE_URL="${SURYA_INFERENCE_URL:-http://${VLLM_HOST}:${VLLM_PO
 export SURYA_INFERENCE_BACKEND="${SURYA_INFERENCE_BACKEND:-vllm}"
 
 echo "Starting OCR API on :8090 (Surya inference URL: ${SURYA_INFERENCE_URL})"
-exec uvicorn app.main:app --host 0.0.0.0 --port 8090 --app-dir /app
+exec /app/.uv_env/bin/uvicorn app.main:app --host 0.0.0.0 --port 8090 --app-dir /app

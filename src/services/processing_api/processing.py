@@ -15,7 +15,7 @@ from services.processing_api.storage import MinioStorage
 
 TEXT_EXTENSIONS = {"txt", "md", "xml"}
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "img"}
-PDF_RENDER_DPI = 100
+PDF_RENDER_DPI = 250
 
 
 class ProcessingService:
