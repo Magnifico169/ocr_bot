@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM vllm/vllm-openai:v0.20.1
 
 WORKDIR /app
 
@@ -12,6 +12,15 @@ COPY pyproject.toml uv.lock ./
 ENV UV_PROJECT_ENVIRONMENT=.uv_env
 RUN uv sync --frozen --no-install-project
 
-COPY app ./app
+ENV HF_HOME=/root/.cache/huggingface
+ENV HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface
+ENV SURYA_INFERENCE_URL=http://127.0.0.1:8000/v1
+ENV SURYA_INFERENCE_BACKEND=vllm
 
-CMD ["/app/.uv_env/bin/python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090"]
+COPY app ./app
+COPY entrypoint.sh ./entrypoint.sh
+RUN chmod +x ./entrypoint.sh
+
+EXPOSE 8090
+
+ENTRYPOINT ["./entrypoint.sh"]

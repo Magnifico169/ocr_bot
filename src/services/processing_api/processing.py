@@ -1,4 +1,3 @@
-import re
 import shutil
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -7,6 +6,7 @@ import fitz
 from PIL import Image, ImageDraw
 
 from app.domain.entities import DocumentVariant
+from services.processing_api import pii
 from services.processing_api.ocr_client import OcrClient
 from services.processing_api.repositories import DocumentStore
 from services.processing_api.schemas import TaskRequest, TaskResult
@@ -39,7 +39,7 @@ class ProcessingService:
             elif request.operation == "convert":
                 results.append(await self._convert(document, request.target_format, request.source_variant))
             elif request.operation == "mask":
-                results.append(await self._mask(document, request.source_variant))
+                results.append(await self._mask(document))
             else:
                 raise ValueError(f"Неизвестная операция: {request.operation}")
 
@@ -65,7 +65,7 @@ class ProcessingService:
                 output_name=f"{Path(document.original_name).stem}.md",
             )
 
-    async def _mask(self, document, mask_mode: str | None = None) -> TaskResult:
+    async def _mask(self, document) -> TaskResult:
         if document.minio_masked_key:
             return TaskResult(
                 file_id=document.file_id,
@@ -74,7 +74,7 @@ class ProcessingService:
                 output_name=f"{Path(document.original_name).stem}_masked{Path(document.minio_masked_key).suffix}",
             )
 
-        mode = mask_mode or "all"
+        mode = "all"
 
         with self._workspace() as workdir:
             source = await self.storage.download(document.minio_original_key, workdir / f"source.{document.extension}")
@@ -133,7 +133,7 @@ class ProcessingService:
 
             if document.extension in TEXT_EXTENSIONS:
                 text = source.read_text(encoding="utf-8", errors="ignore")
-                masked_text = self._mask_text(text)
+                masked_text = pii.mask_text(text)
                 masked_path = workdir / f"masked.{document.extension}"
                 masked_path.write_text(masked_text, encoding="utf-8")
 
@@ -160,7 +160,7 @@ class ProcessingService:
 
             text = await self._extract_text(source, document.extension)
             masked_path = workdir / "masked.pdf"
-            self._text_to_pdf(self._mask_text(text), masked_path)
+            self._text_to_pdf(pii.mask_text(text), masked_path)
             masked_key = f"{document.user_id}/{document.file_id}/masked.pdf"
             await self.storage.upload(masked_path, masked_key, "application/pdf")
 
@@ -245,7 +245,7 @@ class ProcessingService:
         for block in blocks:
             text = block.get("text", "")
             bbox = block.get("bbox")
-            if bbox and self._contains_pii(text):
+            if bbox and pii.contains_pii(text):
                 draw.rectangle(self._expand_bbox(bbox, image.size), fill="black")
 
         save_format = "JPEG" if output.suffix.lower() in {".jpg", ".jpeg"} else None
@@ -279,7 +279,7 @@ class ProcessingService:
                 redactions_added += self._add_pdf_text_redactions(page, page_text)
 
             # OCR visual masking is best-effort. It is intentionally skipped for text-only mode.
-            # For complex PDFs this masks text rendered inside images, but if PaddleOCR fails,
+            # For complex PDFs this masks text rendered inside images, but if OCR fails,
             # the native text-layer redactions above are still saved.
             should_try_visual_ocr = mask_mode in {"images", "all", None} or not page_text
             if should_try_visual_ocr:
@@ -302,7 +302,7 @@ class ProcessingService:
 
     def _add_pdf_text_redactions(self, page: fitz.Page, page_text: str) -> int:
         redactions_added = 0
-        for matched_text in self._find_pii_matches(page_text):
+        for matched_text in pii.find_matches(page_text):
             # search_for works well for exact substrings from the text layer.
             for rect in page.search_for(matched_text):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
@@ -325,7 +325,7 @@ class ProcessingService:
         for block in blocks:
             text = block.get("text", "")
             bbox = block.get("bbox")
-            if not bbox or not self._contains_pii(text):
+            if not bbox or not pii.contains_pii(text):
                 continue
 
             x1, y1, x2, y2 = [float(value) for value in bbox]
@@ -386,41 +386,6 @@ class ProcessingService:
             doc.save(output)
         finally:
             doc.close()
-
-    @classmethod
-    def _find_pii_matches(cls, text: str) -> list[str]:
-        matches: list[str] = []
-        for pattern in cls._pii_patterns():
-            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
-                value = match.group(0).strip()
-                if value:
-                    matches.append(value)
-        # Longest first to avoid partial overlaps in search/redaction.
-        return sorted(set(matches), key=len, reverse=True)
-
-    @staticmethod
-    def _pii_patterns() -> list[str]:
-        return [
-            r"\+?\d[\d\s\-()]{8,}\d",  # phones
-            r"\b\d{3}\b",  # CVV-like
-            r"\b\d{9}\b",  # BIK-like
-            r"[\w.+-]+@[\w-]+\.[\w.-]+",  # email
-            r"\b\d{4}\s?\d{6}\b",  # passport-like
-            r"\b\d{12}\b",  # INN individual-like
-            r"\b\d{11}\b",  # SNILS compact-like
-            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",  # card-like
-        ]
-
-    @classmethod
-    def _contains_pii(cls, text: str) -> bool:
-        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in cls._pii_patterns())
-
-    @classmethod
-    def _mask_text(cls, text: str) -> str:
-        masked = text
-        for pattern in cls._pii_patterns():
-            masked = re.sub(pattern, "■■■■", masked, flags=re.IGNORECASE)
-        return masked
 
     @staticmethod
     def _expand_bbox(bbox: list[int], image_size: tuple[int, int], padding: int = 4) -> tuple[int, int, int, int]:

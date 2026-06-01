@@ -27,8 +27,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_started
-      ocr-service:
-        condition: service_started
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -38,12 +36,29 @@ services:
       context: ./src/services/ocr_service
       dockerfile: Dockerfile
     environment:
-      OCR_DEVICE: cpu
+      SURYA_MODEL_CHECKPOINT: ${SURYA_MODEL_CHECKPOINT:-datalab-to/surya-ocr-2}
+      SURYA_INFERENCE_URL: http://127.0.0.1:8000/v1
+      SURYA_INFERENCE_BACKEND: vllm
+      OCR_VLLM_DTYPE: float16
+      OCR_VLLM_MAX_MODEL_LEN: "8192"
+      OCR_VLLM_MAX_NUM_SEQS: "4"
+      OCR_VLLM_MAX_NUM_BATCHED_TOKENS: "2048"
+      OCR_VLLM_GPU_MEMORY_UTILIZATION: "0.80"
+      HF_HOME: /root/.cache/huggingface
+      HUGGINGFACE_HUB_CACHE: /root/.cache/huggingface
     ports:
       - "8090:8090"
+    shm_size: 8g
+    gpus: all
     volumes:
       - hf-cache:/root/.cache/huggingface
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 900s
 
   postgres:
     image: postgres:16-alpine
