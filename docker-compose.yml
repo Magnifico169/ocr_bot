@@ -27,8 +27,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_started
-      ocr-service:
-        condition: service_started
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -41,9 +39,17 @@ services:
       OCR_DEVICE: cpu
     ports:
       - "8090:8090"
+    shm_size: 8g
+    gpus: all
     volumes:
       - hf-cache:/root/.cache/huggingface
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 900s
 
   postgres:
     image: postgres:16-alpine

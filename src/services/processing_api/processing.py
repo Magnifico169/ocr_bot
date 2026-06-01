@@ -1,4 +1,3 @@
-import re
 import shutil
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -7,6 +6,7 @@ import fitz
 from PIL import Image, ImageDraw
 
 from app.domain.entities import DocumentVariant
+from services.processing_api import pii
 from services.processing_api.ocr_client import OcrClient
 from services.processing_api.repositories import DocumentStore
 from services.processing_api.schemas import TaskRequest, TaskResult
@@ -15,8 +15,13 @@ from services.processing_api.storage import MinioStorage
 
 TEXT_EXTENSIONS = {"txt", "md", "xml"}
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "img"}
-PDF_RENDER_DPI = 100
-
+PDF_RENDER_DPI = 250
+LARGE_BLOCK_AREA_RATIO = 0.08
+MIN_REOCR_BLOCK_SIZE = 180
+TILE_WIDTH = 700
+TILE_HEIGHT = 420
+TILE_OVERLAP = 60
+MAX_REOCR_DEPTH = 1
 
 class ProcessingService:
     def __init__(self, documents: DocumentStore, storage: MinioStorage, ocr: OcrClient, max_pages: int) -> None:
@@ -39,7 +44,7 @@ class ProcessingService:
             elif request.operation == "convert":
                 results.append(await self._convert(document, request.target_format, request.source_variant))
             elif request.operation == "mask":
-                results.append(await self._mask(document, request.source_variant))
+                results.append(await self._mask(document))
             else:
                 raise ValueError(f"Неизвестная операция: {request.operation}")
 
@@ -65,7 +70,7 @@ class ProcessingService:
                 output_name=f"{Path(document.original_name).stem}.md",
             )
 
-    async def _mask(self, document, mask_mode: str | None = None) -> TaskResult:
+    async def _mask(self, document) -> TaskResult:
         if document.minio_masked_key:
             return TaskResult(
                 file_id=document.file_id,
@@ -74,7 +79,7 @@ class ProcessingService:
                 output_name=f"{Path(document.original_name).stem}_masked{Path(document.minio_masked_key).suffix}",
             )
 
-        mode = mask_mode or "all"
+        mode = "all"
 
         with self._workspace() as workdir:
             source = await self.storage.download(document.minio_original_key, workdir / f"source.{document.extension}")
@@ -82,7 +87,7 @@ class ProcessingService:
 
             if document.extension in IMAGE_EXTENSIONS:
                 ocr_payload = await self.ocr.recognize(source)
-                masked_path = self._mask_image_with_blocks(
+                masked_path = await self._mask_image_with_blocks(
                     source=source,
                     output=workdir / f"masked.{document.extension}",
                     blocks=ocr_payload.get("blocks", []),
@@ -133,7 +138,7 @@ class ProcessingService:
 
             if document.extension in TEXT_EXTENSIONS:
                 text = source.read_text(encoding="utf-8", errors="ignore")
-                masked_text = self._mask_text(text)
+                masked_text = pii.mask_text(text)
                 masked_path = workdir / f"masked.{document.extension}"
                 masked_path.write_text(masked_text, encoding="utf-8")
 
@@ -160,7 +165,7 @@ class ProcessingService:
 
             text = await self._extract_text(source, document.extension)
             masked_path = workdir / "masked.pdf"
-            self._text_to_pdf(self._mask_text(text), masked_path)
+            self._text_to_pdf(pii.mask_text(text), masked_path)
             masked_key = f"{document.user_id}/{document.file_id}/masked.pdf"
             await self.storage.upload(masked_path, masked_key, "application/pdf")
 
@@ -238,15 +243,23 @@ class ProcessingService:
 
         return (await self.ocr.recognize(source)).get("text", "")
 
-    def _mask_image_with_blocks(self, source: Path, output: Path, blocks: list[dict]) -> Path:
+    async def _mask_image_with_blocks(
+        self,
+        source: Path,
+        output: Path,
+        blocks: list[dict],
+    ) -> Path:
         image = Image.open(source).convert("RGB")
         draw = ImageDraw.Draw(image)
 
-        for block in blocks:
-            text = block.get("text", "")
-            bbox = block.get("bbox")
-            if bbox and self._contains_pii(text):
-                draw.rectangle(self._expand_bbox(bbox, image.size), fill="black")
+        await self._redact_image_blocks_adaptive(
+            image=image,
+            draw=draw,
+            blocks=blocks,
+            offset=(0, 0),
+            workdir=source.parent,
+            depth=0,
+        )
 
         save_format = "JPEG" if output.suffix.lower() in {".jpg", ".jpeg"} else None
         image.save(output, format=save_format)
@@ -279,7 +292,7 @@ class ProcessingService:
                 redactions_added += self._add_pdf_text_redactions(page, page_text)
 
             # OCR visual masking is best-effort. It is intentionally skipped for text-only mode.
-            # For complex PDFs this masks text rendered inside images, but if PaddleOCR fails,
+            # For complex PDFs this masks text rendered inside images, but if OCR fails,
             # the native text-layer redactions above are still saved.
             should_try_visual_ocr = mask_mode in {"images", "all", None} or not page_text
             if should_try_visual_ocr:
@@ -302,7 +315,7 @@ class ProcessingService:
 
     def _add_pdf_text_redactions(self, page: fitz.Page, page_text: str) -> int:
         redactions_added = 0
-        for matched_text in self._find_pii_matches(page_text):
+        for matched_text in pii.find_matches(page_text):
             # search_for works well for exact substrings from the text layer.
             for rect in page.search_for(matched_text):
                 page.add_redact_annot(rect, fill=(0, 0, 0))
@@ -325,16 +338,22 @@ class ProcessingService:
         for block in blocks:
             text = block.get("text", "")
             bbox = block.get("bbox")
-            if not bbox or not self._contains_pii(text):
+            if not bbox or not pii.contains_pii(text):
                 continue
 
             x1, y1, x2, y2 = [float(value) for value in bbox]
+
+            area_ratio = ((x2 - x1) * (y2 - y1)) / (pix_width * pix_height)
+            if area_ratio >= LARGE_BLOCK_AREA_RATIO:
+                continue
+
             rect = fitz.Rect(
                 x1 * scale_x,
                 y1 * scale_y,
                 x2 * scale_x,
                 y2 * scale_y,
             )
+
             rect = rect + (-2, -2, 2, 2)
             page.add_redact_annot(rect, fill=(0, 0, 0))
             redactions_added += 1
@@ -387,41 +406,6 @@ class ProcessingService:
         finally:
             doc.close()
 
-    @classmethod
-    def _find_pii_matches(cls, text: str) -> list[str]:
-        matches: list[str] = []
-        for pattern in cls._pii_patterns():
-            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
-                value = match.group(0).strip()
-                if value:
-                    matches.append(value)
-        # Longest first to avoid partial overlaps in search/redaction.
-        return sorted(set(matches), key=len, reverse=True)
-
-    @staticmethod
-    def _pii_patterns() -> list[str]:
-        return [
-            r"\+?\d[\d\s\-()]{8,}\d",  # phones
-            r"\b\d{3}\b",  # CVV-like
-            r"\b\d{9}\b",  # BIK-like
-            r"[\w.+-]+@[\w-]+\.[\w.-]+",  # email
-            r"\b\d{4}\s?\d{6}\b",  # passport-like
-            r"\b\d{12}\b",  # INN individual-like
-            r"\b\d{11}\b",  # SNILS compact-like
-            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",  # card-like
-        ]
-
-    @classmethod
-    def _contains_pii(cls, text: str) -> bool:
-        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in cls._pii_patterns())
-
-    @classmethod
-    def _mask_text(cls, text: str) -> str:
-        masked = text
-        for pattern in cls._pii_patterns():
-            masked = re.sub(pattern, "■■■■", masked, flags=re.IGNORECASE)
-        return masked
-
     @staticmethod
     def _expand_bbox(bbox: list[int], image_size: tuple[int, int], padding: int = 4) -> tuple[int, int, int, int]:
         width, height = image_size
@@ -462,3 +446,170 @@ class ProcessingService:
                 shutil.rmtree(path, ignore_errors=True)
 
         return manager()
+
+    async def _redact_image_blocks_adaptive(
+        self,
+        image: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        blocks: list[dict],
+        offset: tuple[int, int],
+        workdir: Path,
+        depth: int,
+    ) -> int:
+        redactions = 0
+
+        for block in blocks:
+            text = block.get("text", "")
+            bbox = block.get("bbox")
+
+            if not bbox or not pii.contains_pii(text):
+                continue
+
+            global_bbox = self._offset_bbox(bbox, offset)
+            global_bbox = self._clamp_bbox(global_bbox, image.size)
+
+            if self._should_reocr_bbox(global_bbox, image.size, depth):
+                redactions += await self._redact_large_image_bbox_by_tiles(
+                    image=image,
+                    draw=draw,
+                    bbox=global_bbox,
+                    workdir=workdir,
+                    depth=depth + 1,
+                )
+                continue
+
+            draw.rectangle(self._expand_bbox(global_bbox, image.size), fill="black")
+            redactions += 1
+
+        return redactions
+
+
+    async def _redact_large_image_bbox_by_tiles(
+        self,
+        image: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        bbox: tuple[int, int, int, int],
+        workdir: Path,
+        depth: int,
+    ) -> int:
+        redactions = 0
+        x1, y1, x2, y2 = bbox
+
+        for tile_bbox in self._iter_tiles_in_bbox(bbox):
+            tx1, ty1, tx2, ty2 = tile_bbox
+
+            crop = image.crop((tx1, ty1, tx2, ty2))
+            tile_path = workdir / f"tile_{tx1}_{ty1}_{tx2}_{ty2}.png"
+            crop.save(tile_path)
+
+            try:
+                payload = await self.ocr.recognize(tile_path)
+            finally:
+                tile_path.unlink(missing_ok=True)
+
+            tile_blocks = payload.get("blocks", [])
+
+            if tile_blocks:
+                redactions += await self._redact_image_blocks_adaptive(
+                    image=image,
+                    draw=draw,
+                    blocks=tile_blocks,
+                    offset=(tx1, ty1),
+                    workdir=workdir,
+                    depth=depth,
+                )
+            elif pii.contains_pii(payload.get("text", "")):
+                # Последний fallback: маскируем плитку, но не весь исходный huge block.
+                draw.rectangle(self._expand_bbox(tile_bbox, image.size), fill="black")
+                redactions += 1
+
+        return redactions
+
+
+    def _should_reocr_bbox(
+        self,
+        bbox: tuple[int, int, int, int],
+        image_size: tuple[int, int],
+        depth: int,
+    ) -> bool:
+        if depth >= MAX_REOCR_DEPTH:
+            return False
+
+        x1, y1, x2, y2 = bbox
+        width = x2 - x1
+        height = y2 - y1
+
+        if width < MIN_REOCR_BLOCK_SIZE or height < MIN_REOCR_BLOCK_SIZE:
+            return False
+
+        return self._bbox_area_ratio(bbox, image_size) >= LARGE_BLOCK_AREA_RATIO
+
+
+    @staticmethod
+    def _bbox_area_ratio(
+        bbox: tuple[int, int, int, int],
+        image_size: tuple[int, int],
+    ) -> float:
+        image_width, image_height = image_size
+        x1, y1, x2, y2 = bbox
+
+        if image_width <= 0 or image_height <= 0:
+            return 0.0
+
+        return max(0, x2 - x1) * max(0, y2 - y1) / (image_width * image_height)
+
+
+    @staticmethod
+    def _offset_bbox(
+        bbox: list[int] | tuple[int, int, int, int],
+        offset: tuple[int, int],
+    ) -> tuple[int, int, int, int]:
+        ox, oy = offset
+        x1, y1, x2, y2 = [int(value) for value in bbox]
+        return x1 + ox, y1 + oy, x2 + ox, y2 + oy
+
+
+    @staticmethod
+    def _clamp_bbox(
+        bbox: tuple[int, int, int, int],
+        image_size: tuple[int, int],
+    ) -> tuple[int, int, int, int]:
+        width, height = image_size
+        x1, y1, x2, y2 = bbox
+
+        return (
+            max(0, min(width, x1)),
+            max(0, min(height, y1)),
+            max(0, min(width, x2)),
+            max(0, min(height, y2)),
+        )
+
+
+    @staticmethod
+    def _iter_tiles_in_bbox(
+        bbox: tuple[int, int, int, int],
+        tile_width: int = TILE_WIDTH,
+        tile_height: int = TILE_HEIGHT,
+        overlap: int = TILE_OVERLAP,
+    ):
+        x1, y1, x2, y2 = bbox
+
+        step_x = max(1, tile_width - overlap)
+        step_y = max(1, tile_height - overlap)
+
+        y = y1
+        while y < y2:
+            x = x1
+            tile_y2 = min(y + tile_height, y2)
+
+            while x < x2:
+                tile_x2 = min(x + tile_width, x2)
+                yield x, y, tile_x2, tile_y2
+
+                if tile_x2 >= x2:
+                    break
+                x += step_x
+
+            if tile_y2 >= y2:
+                break
+            y += step_y

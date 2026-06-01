@@ -1,17 +1,16 @@
 [project]
-name = "telegram-clean-doc-bot"
-version = "0.3.0"
-description = "Telegram bot + processing API + Surya OCR service"
+name = "ocr-service"
+version = "0.1.0"
+description = "Surya OCR HTTP service"
 requires-python = ">=3.11"
 dependencies = [
+    "surya-ocr>=0.20.0",
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
     "python-multipart>=0.0.9",
-    "pillow>=10.3.0",
-    "paddleocr>=3.0.0",
-    "paddlepaddle>=3.0.0",
+    "transformers>=4.57.0",
+    "tokenizers>=0.21.0",
+    "accelerate>=1.13.0",
+    "bs4>=0.0.2",
+    "beautifulsoup4>=4.14.3",
 ]
-
-[tool.ruff]
-line-length = 100
-target-version = "py311"

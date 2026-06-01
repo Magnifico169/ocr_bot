@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, WebSocket
 
 from services.processing_api.config import ProcessingSettings
@@ -6,6 +8,8 @@ from services.processing_api.processing import ProcessingService
 from services.processing_api.repositories import DocumentStore
 from services.processing_api.schemas import TaskRequest, TaskResponse
 from services.processing_api.storage import MinioStorage
+
+logger = logging.getLogger(__name__)
 
 settings = ProcessingSettings()
 
@@ -38,6 +42,7 @@ async def task_socket(websocket: WebSocket) -> None:
         response = TaskResponse(status="ok", results=results)
         await websocket.send_json(response.model_dump())
     except Exception as exc:
+        logger.exception("Task processing failed")
         await websocket.send_json(TaskResponse(status="error", message=str(exc)).model_dump())
     finally:
         await websocket.close()
