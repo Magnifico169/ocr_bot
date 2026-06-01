@@ -14,7 +14,6 @@ ocr_model: PaddleOCR | None = None
 async def startup() -> None:
     global ocr_model
     ocr_model = PaddleOCR(
-        lang="ru",
         device="cpu",
         enable_mkldnn=False,
         use_doc_orientation_classify=False,

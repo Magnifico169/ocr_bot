@@ -15,6 +15,7 @@ from services.processing_api.storage import MinioStorage
 
 TEXT_EXTENSIONS = {"txt", "md", "xml"}
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "img"}
+PDF_RENDER_DPI = 100
 
 
 class ProcessingService:
@@ -222,11 +223,17 @@ class ProcessingService:
                 text = page.get_text("text").strip()
                 if text:
                     chunks.append(text)
-                else:
-                    pix = page.get_pixmap(dpi=120)
+                    continue
+
+                # OCR only for scanned pages. If OCR is unstable, do not fail the whole PDF.
+                try:
+                    pix = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False)
                     image_path = source.parent / f"page_{page.number + 1}.png"
                     pix.save(image_path)
                     chunks.append((await self.ocr.recognize(image_path)).get("text", ""))
+                except Exception as exc:
+                    chunks.append(f"[OCR page {page.number + 1} failed: {exc}]")
+            doc.close()
             return "\n\n".join(chunks)
 
         return (await self.ocr.recognize(source)).get("text", "")
@@ -243,37 +250,101 @@ class ProcessingService:
 
         save_format = "JPEG" if output.suffix.lower() in {".jpg", ".jpeg"} else None
         image.save(output, format=save_format)
+        image.close()
         return output
 
     async def _mask_pdf(self, source: Path, output: Path, mask_mode: str) -> tuple[Path, str]:
-        src_doc = fitz.open(source)
-        if len(src_doc) > self.max_pages:
+        """CPU-safe PDF masking.
+
+        This method no longer OCRs every page unconditionally. For complex PDFs it first uses the
+        native text layer and applies PyMuPDF redactions. OCR is used only for scanned pages or,
+        in image/all mode, as best-effort visual masking. OCR failures are recorded in transcript
+        but do not fail the entire document.
+        """
+        doc = fitz.open(source)
+        if len(doc) > self.max_pages:
+            doc.close()
             raise ValueError(f"Документ превышает ограничение в {self.max_pages} страниц")
 
-        out_doc = fitz.open()
         transcript_chunks: list[str] = []
 
-        for page_index, page in enumerate(src_doc):
-            pix = page.get_pixmap(dpi=120)
-            image_path = source.parent / f"pdf_page_{page_index + 1}.png"
-            pix.save(image_path)
+        for page_index, page in enumerate(doc):
+            page_text = page.get_text("text").strip()
+            if page_text:
+                transcript_chunks.append(page_text)
 
-            ocr_payload = await self.ocr.recognize(image_path)
-            transcript_chunks.append(ocr_payload.get("text", ""))
+            redactions_added = 0
 
-            masked_page = self._mask_image_with_blocks(
-                source=image_path,
-                output=source.parent / f"masked_page_{page_index + 1}.png",
-                blocks=ocr_payload.get("blocks", []),
-            )
+            if mask_mode in {"text", "all", None} and page_text:
+                redactions_added += self._add_pdf_text_redactions(page, page_text)
 
-            image = Image.open(masked_page)
-            rect = fitz.Rect(0, 0, image.width, image.height)
-            new_page = out_doc.new_page(width=image.width, height=image.height)
-            new_page.insert_image(rect, filename=str(masked_page))
+            # OCR visual masking is best-effort. It is intentionally skipped for text-only mode.
+            # For complex PDFs this masks text rendered inside images, but if PaddleOCR fails,
+            # the native text-layer redactions above are still saved.
+            should_try_visual_ocr = mask_mode in {"images", "all", None} or not page_text
+            if should_try_visual_ocr:
+                try:
+                    ocr_payload = await self._ocr_pdf_page_as_image(page, source.parent, page_index)
+                    ocr_text = ocr_payload.get("text", "").strip()
+                    if ocr_text and not page_text:
+                        transcript_chunks.append(ocr_text)
 
-        out_doc.save(output)
+                    redactions_added += self._add_pdf_ocr_redactions(page, ocr_payload.get("blocks", []))
+                except Exception as exc:
+                    transcript_chunks.append(f"[OCR page {page_index + 1} failed: {exc}]")
+
+            if redactions_added:
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+
+        doc.save(output, garbage=4, deflate=True)
+        doc.close()
         return output, "\n\n".join(transcript_chunks)
+
+    def _add_pdf_text_redactions(self, page: fitz.Page, page_text: str) -> int:
+        redactions_added = 0
+        for matched_text in self._find_pii_matches(page_text):
+            # search_for works well for exact substrings from the text layer.
+            for rect in page.search_for(matched_text):
+                page.add_redact_annot(rect, fill=(0, 0, 0))
+                redactions_added += 1
+        return redactions_added
+
+    async def _ocr_pdf_page_as_image(self, page: fitz.Page, workdir: Path, page_index: int) -> dict:
+        pix = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False)
+        image_path = workdir / f"pdf_page_{page_index + 1}.png"
+        pix.save(image_path)
+        return await self.ocr.recognize(image_path)
+
+    def _add_pdf_ocr_redactions(self, page: fitz.Page, blocks: list[dict]) -> int:
+        redactions_added = 0
+        page_rect = page.rect
+        pix_width, pix_height = self._page_pixel_size(page, PDF_RENDER_DPI)
+        scale_x = page_rect.width / pix_width
+        scale_y = page_rect.height / pix_height
+
+        for block in blocks:
+            text = block.get("text", "")
+            bbox = block.get("bbox")
+            if not bbox or not self._contains_pii(text):
+                continue
+
+            x1, y1, x2, y2 = [float(value) for value in bbox]
+            rect = fitz.Rect(
+                x1 * scale_x,
+                y1 * scale_y,
+                x2 * scale_x,
+                y2 * scale_y,
+            )
+            rect = rect + (-2, -2, 2, 2)
+            page.add_redact_annot(rect, fill=(0, 0, 0))
+            redactions_added += 1
+
+        return redactions_added
+
+    @staticmethod
+    def _page_pixel_size(page: fitz.Page, dpi: int) -> tuple[float, float]:
+        zoom = dpi / 72
+        return page.rect.width * zoom, page.rect.height * zoom
 
     async def _save_transcript(self, document, workdir: Path, text: str) -> str:
         md_path = workdir / "transcript.md"
@@ -286,8 +357,11 @@ class ProcessingService:
     def _validate_pages(self, source: Path, extension: str) -> None:
         if extension == "pdf":
             doc = fitz.open(source)
-            if len(doc) > self.max_pages:
-                raise ValueError(f"Документ превышает ограничение в {self.max_pages} страниц")
+            try:
+                if len(doc) > self.max_pages:
+                    raise ValueError(f"Документ превышает ограничение в {self.max_pages} страниц")
+            finally:
+                doc.close()
 
     async def _convert_file(self, source: Path, output: Path, source_extension: str, target_format: str) -> None:
         if target_format in {"txt", "md", "xml"}:
@@ -306,38 +380,45 @@ class ProcessingService:
     @staticmethod
     def _text_to_pdf(text: str, output: Path) -> None:
         doc = fitz.open()
-        page = doc.new_page()
-        page.insert_text((72, 72), text[:6000], fontsize=11)
-        doc.save(output)
+        try:
+            page = doc.new_page()
+            page.insert_text((72, 72), text[:6000], fontsize=11)
+            doc.save(output)
+        finally:
+            doc.close()
+
+    @classmethod
+    def _find_pii_matches(cls, text: str) -> list[str]:
+        matches: list[str] = []
+        for pattern in cls._pii_patterns():
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                value = match.group(0).strip()
+                if value:
+                    matches.append(value)
+        # Longest first to avoid partial overlaps in search/redaction.
+        return sorted(set(matches), key=len, reverse=True)
 
     @staticmethod
-    def _contains_pii(text: str) -> bool:
-        patterns = [
-            r"\+?\d[\d\s\-()]{8,}\d",
-            r"\b\d{3}\b",
-            r"\b\d{9}\b",
-            r"[\w.+-]+@[\w-]+\.[\w.-]+",
-            r"\b\d{4}\s?\d{6}\b",
-            r"\b\d{12}\b",
-            r"\b\d{11}\b",
-            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",
+    def _pii_patterns() -> list[str]:
+        return [
+            r"\+?\d[\d\s\-()]{8,}\d",  # phones
+            r"\b\d{3}\b",  # CVV-like
+            r"\b\d{9}\b",  # BIK-like
+            r"[\w.+-]+@[\w-]+\.[\w.-]+",  # email
+            r"\b\d{4}\s?\d{6}\b",  # passport-like
+            r"\b\d{12}\b",  # INN individual-like
+            r"\b\d{11}\b",  # SNILS compact-like
+            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",  # card-like
         ]
-        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+    @classmethod
+    def _contains_pii(cls, text: str) -> bool:
+        return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in cls._pii_patterns())
 
     @classmethod
     def _mask_text(cls, text: str) -> str:
         masked = text
-        patterns = [
-            r"\+?\d[\d\s\-()]{8,}\d",
-            r"\b\d{3}\b",
-            r"\b\d{9}\b",
-            r"[\w.+-]+@[\w-]+\.[\w.-]+",
-            r"\b\d{4}\s?\d{6}\b",
-            r"\b\d{12}\b",
-            r"\b\d{11}\b",
-            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",
-        ]
-        for pattern in patterns:
+        for pattern in cls._pii_patterns():
             masked = re.sub(pattern, "■■■■", masked, flags=re.IGNORECASE)
         return masked
 
